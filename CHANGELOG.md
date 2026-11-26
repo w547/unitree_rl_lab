@@ -10,6 +10,43 @@
 4. 只记事实：改了什么、为什么改、怎么验证的；不写过程叙述，不重复背景。
 5. `logs/` 下的构建运行日志属于产物，不写入本文件；配置项若只是运行期临时修改，需注明是否恢复。
 
+## 2026-11-26
+
+因为 G1 29DoF 速度策略迭代出两版、sim2sim 摔倒排查已结束，从「`velocity/v0` 单版本 + 常驻姿态/偏航诊断日志」修改为「`velocity/v01`、`v02` 两版并存、默认加载 `v02`，诊断日志撤除」。
+
+### 背景
+
+`config/config.yaml` 的 `Velocity.policy_dir` 指向 `config/policy/velocity`；`param::parser_policy_dir`（`deploy/include/param.h`）在该目录下按目录名排序，取最后一个含 `exported` 的子目录，因此新增 `v02` 后不改 `config.yaml` 即默认加载 `v02`。
+
+### 改动
+
+| 类型 | 文件 | 说明 |
+|---|---|---|
+| 删除 | `deploy/robots/g1_29dof/config/policy/velocity/v0/` | 旧版目录整体移除（`policy.onnx`、`deploy.yaml`），内容迁入 `v01` |
+| 新增 | `deploy/robots/g1_29dof/config/policy/velocity/v01/exported/policy.onnx` | 与旧 `v0` 的 `policy.onnx` 二进制一致（sha256 `610c27e4…51406f`），属迁移 |
+| 新增 | `deploy/robots/g1_29dof/config/policy/velocity/v01/exported/policy_deploy.onnx` | 用于 BM（BeyondMimic）部署层的 FSM 部署：该层从 ONNX 元数据读关节顺序/增益/默认位姿/观测与命令布局，而 `policy.onnx` 不含元数据，故由 `policy.onnx` + `params/deploy.yaml` 生成——注入 `joint_names`、`joint_stiffness`/`joint_damping`（按 `joint_ids_map` 重排为策略序）、`default_joint_pos`、`action_scale`、`observation_names`/`observation_history_lengths`/`command_names`，并把训练期观测缩放（`base_ang_vel*0.2`、`joint_vel*0.05`）并入计算图（多出 `obs_scale` 输入与 `obs_scaled` 节点）。本仓库 `State_RLBase` 不读它，仍加载 `policy.onnx` |
+| 新增 | `deploy/robots/g1_29dof/config/policy/velocity/v01/params/deploy.yaml` | 数值与旧 `v0` 完全相同，仅补充逐字段注释 |
+| 新增 | `deploy/robots/g1_29dof/config/policy/velocity/v02/exported/policy.onnx` | 新版速度策略（sha256 `5aaab514…eb6376`） |
+| 新增 | `deploy/robots/g1_29dof/config/policy/velocity/v02/params/deploy.yaml` | 无注释；Kp 0 基索引 13、14 由 200 降为 40，Kd 0 基索引 15–28 由 10 降为 1；观测、动作、命令段与 v01 相同 |
+| 修改 | `deploy/include/isaaclab/envs/mdp/terminations.h` | 撤除 10-29 引入的 `log_orientation`（4 Hz 倾角/四元数诊断），`bad_orientation` 恢复为回退前的单行判断 |
+| 修改 | `deploy/robots/g1_29dof/src/State_Mimic.cpp` | 撤除 `enter()` 中的偏航对齐诊断打印 |
+| 新增 | `doc/QA/2026-11-12_七层运行时清单_逐层文件版.md` | 七层运行时逐层文件清单 |
+| 新增 | `doc/QA/2026-11-12_协同控制闭环流程代码对照.md` | 50 Hz 闭环流程各环节与代码位置对照 |
+| 新增 | `doc/QA/2026-11-12_机器人契约检查表评审.md`、`2026-11-12_机器人契约检查表评审_2.md` | 契约检查表评审与整合版 |
+| 新增 | `doc/QA/2026-11-12_算法交付与部署校验交接表.md` | 算法交付 → 部署动作 → 校验判定三列交接表 |
+
+### 验证
+
+- 两份 `deploy.yaml` 经 YAML 解析通过，`stiffness`/`damping`/`action.scale`/`action.offset` 均 29 维；v01 与 v02 逐项比对，差异仅 Kp 索引 13、14 与 Kd 索引 15–28
+- `v01/exported/policy.onnx` 与 `HEAD` 的 `v0/exported/policy.onnx` sha256 相同；两个被改动的 C++ 文件与 `35e6a1f^` 一致，属干净回退
+- `policy_deploy.onnx` 的图内元数据（`joint_stiffness`/`joint_damping`/`action_scale`/`default_joint_pos`）与 v01 `deploy.yaml` 按 `joint_ids_map` 重排后的数值逐项一致
+- `git fetch origin` 后本地 `da083fd` 与 `origin/main` 一致
+
+### 已知限制
+
+- 未重新编译 `g1_ctrl`、未跑 MuJoCo 闭环；默认策略已变为 `v02`，联调前需确认 `v02` 即目标版本
+- `policy_deploy.onnx` 只按 v01（与 v0 同一套增益）生成，`v02` 尚无对应文件；改用 `v02` 做 ROS2 sim2sim 前需另行生成
+
 ## 2026-10-29
 
 因为要用官方 `unitree_mujoco` 给 lab 工程做无手柄 sim2sim，从“官方仿真器不支持键盘、缺少 MuJoCo 引擎、lab 只能借 mjlab 的入口手动分步启动”修改为“官方仿真器支持键盘手柄，双击 `unitree_rl_lab_编译并运行.desktop` 即完成编译并启动 G1 仿真闭环”。
