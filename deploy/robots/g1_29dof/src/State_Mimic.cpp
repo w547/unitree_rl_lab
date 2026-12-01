@@ -3,6 +3,9 @@
 #include "isaaclab/envs/mdp/observations/observations.h"
 #include "isaaclab/envs/mdp/actions/joint_actions.h"
 
+#include <cmath>
+#include <mutex>
+
 static Eigen::Quaternionf init_quat;
 std::shared_ptr<State_Mimic::MotionLoader_> State_Mimic::motion = nullptr;
 
@@ -11,12 +14,24 @@ Eigen::Quaternionf torso_quat_w(isaaclab::ManagerBasedRLEnv* env) {
     G1Type* robot = dynamic_cast<G1Type*>(env->robot.get());
 
     auto root_quat = env->robot->data.root_quat_w;
-    auto & motors = robot->lowstate->msg_.motor_state();
+
+    // 必须持 lowstate->mutex_ 读取：DDS 回调线程是持锁整包覆写 msg_
+    // （其中 motor_state 是序列，赋值时会 resize/搬移内部缓冲区），
+    // 裸读可能读到被重分配的内存，得到 1e9 量级垃圾值，
+    // 污染 motion_anchor_ori_b 观测后策略会输出 1e10 级动作，一进入就炸。
+    float waist[3] = {0.0f, 0.0f, 0.0f};
+    {
+        std::lock_guard<std::mutex> lock(robot->lowstate->mutex_);
+        auto & motors = robot->lowstate->msg_.motor_state();
+        waist[0] = motors[12].q();
+        waist[1] = motors[13].q();
+        waist[2] = motors[14].q();
+    }
 
     Eigen::Quaternionf torso_quat = root_quat \
-        * Eigen::AngleAxisf(motors[12].q(), Eigen::Vector3f::UnitZ()) \
-        * Eigen::AngleAxisf(motors[13].q(), Eigen::Vector3f::UnitX()) \
-        * Eigen::AngleAxisf(motors[14].q(), Eigen::Vector3f::UnitY()) \
+        * Eigen::AngleAxisf(waist[0], Eigen::Vector3f::UnitZ()) \
+        * Eigen::AngleAxisf(waist[1], Eigen::Vector3f::UnitX()) \
+        * Eigen::AngleAxisf(waist[2], Eigen::Vector3f::UnitY()) \
     ;
     return torso_quat;
 };
@@ -91,12 +106,15 @@ REGISTER_OBSERVATION(motion_command)
 
 REGISTER_OBSERVATION(motion_anchor_ori_b)
 {
-    // auto & robot = env->robot;
-    auto real_quat_w = torso_quat_w(env);
-    auto ref_quat_w = anchor_quat_w(State_Mimic::motion);
+    Eigen::Quaternionf real_quat_w = torso_quat_w(env);
+    Eigen::Quaternionf ref_quat_w = anchor_quat_w(State_Mimic::motion);
 
-    auto rot_ = (init_quat * ref_quat_w).conjugate() * real_quat_w;
-    auto rot = rot_.toRotationMatrix().transpose();
+    // 必须用显式类型接收求值结果：若写成 auto rot = rot_.toRotationMatrix().transpose()，
+    // rot 会变成引用临时矩阵的 Eigen 表达式，临时销毁后读取越界内存，
+    // 导致该观测出现 0 或 1e9 级垃圾值、策略输出爆炸、入场即摔。
+    Eigen::Quaternionf rot_ = (init_quat * ref_quat_w).normalized().conjugate() * real_quat_w;
+    rot_.normalize();
+    Eigen::Matrix3f rot = rot_.toRotationMatrix().transpose();
 
     Eigen::Matrix<float, 6, 1> data;
     data << rot(0, 0), rot(0, 1), rot(1, 0), rot(1, 1), rot(2, 0), rot(2, 1);
@@ -171,8 +189,10 @@ void State_Mimic::enter()
 
     motion = motion_; // set for specific motion
     env->reset();
+    action_warned_ = false;
+    last_good_action_.clear();
     // Start policy thread
-    policy_thread_running = true;
+    policy_thread_running.store(true);
     policy_thread = std::thread([this]{
         using clock = std::chrono::high_resolution_clock;
         const std::chrono::duration<double> desiredDuration(env->step_dt);
@@ -182,13 +202,16 @@ void State_Mimic::enter()
         const auto start = clock::now();
         auto sleepTill = start + dt;
 
+        // 先把参考定位到 time_start，再算 yaw 对齐量。
+        // 顺序反过来（先算 init_quat 再 reset）会用到上一次会话残留的参考帧，
+        // 第二次进入同一支舞时 init_quat 的 yaw 基准是错的，机器人会原地拧。
+        motion->reset(env->robot->data, time_range_[0]);
         auto ref_yaw = isaaclab::yawQuaternion(motion->root_quaternion()).toRotationMatrix();
         auto robot_yaw = isaaclab::yawQuaternion(torso_quat_w(env.get())).toRotationMatrix();
         init_quat = robot_yaw * ref_yaw.transpose();
-        motion->reset(env->robot->data, time_range_[0]);
         env->reset();
 
-        while (policy_thread_running)
+        while (policy_thread_running.load())
         {
             env->robot->update();
             motion->update(env->episode_length * env->step_dt + time_range_[0]);
@@ -205,7 +228,40 @@ void State_Mimic::enter()
 void State_Mimic::run()
 {
     auto action = env->action_manager->processed_actions();
-    for(int i(0); i < env->robot->data.joint_ids_map.size(); i++) {
-        lowcmd->msg_.motor_cmd()[env->robot->data.joint_ids_map[i]].q() = action[i];
+    const auto & joint_ids_map = env->robot->data.joint_ids_map;
+
+    if (action.size() != joint_ids_map.size()) {
+        if (!action_warned_) {
+            action_warned_ = true;
+            spdlog::error("State_Mimic: action size {} != joint count {}, hold command",
+                          action.size(), joint_ids_map.size());
+        }
+        return;
+    }
+
+    // 异常动作保护：策略偶发吐出非有限值/量级失控的动作时，保持上一拍有效目标，
+    // 而不是把 1e9 级的目标角直接下发给电机（现场表现是机器人瞬间炸开）。
+    bool valid = true;
+    for (const auto & v : action) {
+        if (!std::isfinite(v) || std::fabs(v) > 20.0f) {
+            valid = false;
+            break;
+        }
+    }
+    if (!valid) {
+        if (!action_warned_) {
+            action_warned_ = true;
+            spdlog::error("State_Mimic: invalid policy action, hold last valid target");
+        }
+        if (last_good_action_.size() != action.size()) {
+            return;
+        }
+        action = last_good_action_;
+    } else {
+        last_good_action_ = action;
+    }
+
+    for(size_t i(0); i < joint_ids_map.size(); i++) {
+        lowcmd->msg_.motor_cmd()[joint_ids_map[i]].q() = action[i];
     }
 }

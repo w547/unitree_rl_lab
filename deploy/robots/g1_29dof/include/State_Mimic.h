@@ -1,6 +1,9 @@
 #pragma once
 
 #include "FSM/State_RLBase.h"
+#include "JointLogger.h"
+
+#include <atomic>
 
 class State_Mimic : public FSMState
 {
@@ -13,7 +16,7 @@ public:
     
     void exit()
     {
-        policy_thread_running = false;
+        policy_thread_running.store(false);
         if (policy_thread.joinable()) {
             policy_thread.join();
         }
@@ -27,8 +30,13 @@ private:
     std::shared_ptr<MotionLoader_> motion_; // for saving
 
     std::thread policy_thread;
-    bool policy_thread_running = false;
+    std::atomic<bool> policy_thread_running{false};
     std::array<float, 2> time_range_;
+    std::unique_ptr<g1log::JointLog> joint_log_;
+
+    // 异常动作保护：非有限值 / 量级失控时保持上一拍有效目标
+    std::vector<float> last_good_action_;
+    bool action_warned_ = false;
 };
 
 class State_Mimic::MotionLoader_

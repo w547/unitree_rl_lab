@@ -95,7 +95,13 @@ protected:
     void _prapare_terms()
     {
         // check whether have multiple input
-        bool only_one_input = this->cfg.begin()->second["params"].IsDefined(); // trick to check
+        bool only_one_input = false;
+        for (auto it = this->cfg.begin()->second.begin(); it != this->cfg.begin()->second.end(); ++it) {
+            if (it->first.as<std::string>() == "params") {
+                only_one_input = true;
+                break;
+            }
+        }
         if(only_one_input) {
             group_obs_term_cfgs_["obs"] = _prepare_group_terms(this->cfg); // default group name
         } else {
@@ -145,6 +151,11 @@ protected:
 
 
             auto obs = term_cfg.func(this->env, term_cfg.params);
+            if(!term_cfg.scale.empty() && term_cfg.scale.size() != 1 && term_cfg.scale.size() != obs.size()) {
+                throw std::runtime_error("Observation term '" + term_name + "' scale size " +
+                    std::to_string(term_cfg.scale.size()) + " does not match term size " +
+                    std::to_string(obs.size()));
+            }
             term_cfg.reset(obs);
 
             terms.push_back(term_cfg);

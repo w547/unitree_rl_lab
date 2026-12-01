@@ -35,12 +35,16 @@ usage() {
   F + ↑         Passive -> FixStand
   T + U         FixStand/Velocity 互切
   按住 F 2 秒 + ↓ / ←   Velocity -> Mimic_Dance_102 / Mimic_Gangnam_Style
+  按住 F 2 秒 + →       Velocity -> Trick_Flip（BM 后空翻，播完自动回 Velocity）
+  RB + X        中止特技并回到 Velocity
   F + K         回到 Passive
   W/S A/D Q/E   前后 / 横移 / 转向
   8 / 7         下放 / 收紧吊带；9 松开吊带
 
 说明:
   - 机器人初始由吊带吊起，先按 F+↑ 进 FixStand，再按 8 逐次下放到脚刚触地
+  - 触发 Trick_Flip 前务必先按 9 松开吊带：参考动作含约 5 m 助跑 + 后空翻，
+    约 5.2 s 仿真时间（仿真慢于实时时墙钟会更久），吊带会直接破坏起跳和落地
   - 退出时会自动恢复 config.yaml 并关闭仿真器和控制器
 EOF
 }
